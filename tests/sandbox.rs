@@ -124,7 +124,7 @@ fn net_namespace_connect_fails() {
         .prepare()
         .unwrap();
     let exit = in_child(|| {
-        if prepared.apply_in_child().is_err() {
+        if unsafe { prepared.apply_in_child() }.is_err() {
             return 90;
         }
         unsafe {
@@ -253,7 +253,7 @@ exit 0"#;
     let target = std::ffi::CString::new(denied.join("g").to_str().unwrap()).unwrap();
     let inside = std::ffi::CString::new(allowed.join("g").to_str().unwrap()).unwrap();
     let exit = in_child(|| {
-        if prepared.apply_in_child().is_err() {
+        if unsafe { prepared.apply_in_child() }.is_err() {
             return 90;
         }
         unsafe {
@@ -324,7 +324,7 @@ fn seccomp_denied_syscall_errno_allowed_works() {
     let mut fds = [0; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let exit = in_child(|| {
-        if prepared.apply_in_child().is_err() {
+        if unsafe { prepared.apply_in_child() }.is_err() {
             return 90;
         }
         unsafe {
@@ -352,7 +352,7 @@ fn seccomp_denied_syscall_kills_by_default() {
         .prepare()
         .unwrap();
     let exit = in_child(|| {
-        if prepared.apply_in_child().is_err() {
+        if unsafe { prepared.apply_in_child() }.is_err() {
             return 90;
         }
         unsafe { libc::syscall(libc::SYS_getpid) };
@@ -373,7 +373,7 @@ fn seccomp_rejects_x32_abi() {
         .prepare()
         .unwrap();
     let exit = in_child(|| {
-        if prepared.apply_in_child().is_err() {
+        if unsafe { prepared.apply_in_child() }.is_err() {
             return 90;
         }
         unsafe {

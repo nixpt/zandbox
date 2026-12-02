@@ -56,7 +56,10 @@ unsafe { cmd.pre_exec(move || prepared.apply_in_child().map(drop).map_err(Into::
 ```
 
 `Prepared::report()` says what will be applied and what (non-strict) was
-skipped; `apply_in_child` returns an `Applied` with what the child did.
+skipped; `apply_in_child` (an `unsafe fn`: read its `# Safety` section)
+returns an `Applied` with what the child did. Before anything else it marks
+every descriptor above 2 close-on-exec (`Profile::keep_fd` opts one out) and
+starts a new session (`Profile::new_session(false)` opts out).
 
 ## Guarantees
 
