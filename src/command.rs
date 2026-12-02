@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
@@ -95,18 +96,46 @@ impl Command {
         for (k, v) in prepared.env_vars() {
             inner.env(k, v);
         }
-        let report = prepared.report().clone();
+        let mut report = prepared.report().clone();
+        let cgroup_requested = prepared.cgroup_path().is_some();
         let cgroup = prepared.take_cgroup_guard();
-        // SAFETY: apply_in_child is async-signal-safe (syscalls only).
+        // What the child could not apply comes back over a close-on-exec
+        // pipe: the child writes before `execve`, and `spawn` returns only
+        // after it, so the bytes are there when we read.
+        let (rd, wr) = status_pipe().map_err(Error::Spawn)?;
+        let wr_fd = wr.as_raw_fd();
+        // SAFETY: apply_in_child runs in the forked child, which execs next;
+        // it and the write below are async-signal-safe (syscalls only).
         unsafe {
             inner.pre_exec(move || {
-                prepared
-                    .apply_in_child()
-                    .map(|_| ())
-                    .map_err(io::Error::from)
+                let applied = prepared.apply_in_child().map_err(io::Error::from)?;
+                let byte = [applied.cgroup_joined as u8 | (applied.fds_sealed as u8) << 1];
+                libc::write(wr_fd, byte.as_ptr().cast(), 1);
+                Ok(())
             });
         }
-        let child = inner.spawn().map_err(Error::Spawn)?;
+        let spawned = inner.spawn();
+        // Dropping the std command closes the closure's copy of `wr` only if
+        // we also drop ours: the read below ends when both are gone.
+        drop(inner);
+        drop(wr);
+        let child = spawned.map_err(Error::Spawn)?;
+        let mut byte = [0u8; 1];
+        let n = read_retry(&rd, &mut byte);
+        if n == 1 {
+            if cgroup_requested && byte[0] & 1 == 0 {
+                report.skip(
+                    "cgroup",
+                    "the child could not join its cgroup (write to cgroup.procs refused); it runs outside it",
+                );
+            }
+            if byte[0] & 2 == 0 {
+                report.skip(
+                    "fds",
+                    "inherited descriptors could not all be marked close-on-exec",
+                );
+            }
+        }
         Ok(Child {
             inner: child,
             report,
@@ -196,5 +225,44 @@ impl Child {
     /// The underlying std child (stdin/stdout/stderr handles live here).
     pub fn std_mut(&mut self) -> &mut std::process::Child {
         &mut self.inner
+    }
+}
+
+/// A close-on-exec pipe whose both ends are above fd 2, so std's stdio
+/// `dup2` into 0..=2 cannot clobber the write end.
+fn status_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe2 writes two ints.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out = [0 as libc::c_int; 2];
+    for (i, fd) in fds.into_iter().enumerate() {
+        // SAFETY: fd is ours; F_DUPFD_CLOEXEC returns a new descriptor >= 3.
+        let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        let err = io::Error::last_os_error();
+        // SAFETY: closing our own descriptor.
+        unsafe { libc::close(fd) };
+        if n < 0 {
+            for o in out.iter().take(i) {
+                // SAFETY: closing a descriptor we just made.
+                unsafe { libc::close(*o) };
+            }
+            return Err(err);
+        }
+        out[i] = n;
+    }
+    // SAFETY: both are fresh descriptors we own.
+    unsafe { Ok((OwnedFd::from_raw_fd(out[0]), OwnedFd::from_raw_fd(out[1]))) }
+}
+
+fn read_retry(fd: &OwnedFd, buf: &mut [u8]) -> isize {
+    loop {
+        // SAFETY: buf is a valid writable buffer.
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return n;
     }
 }

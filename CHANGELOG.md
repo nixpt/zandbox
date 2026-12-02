@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.0 — unreleased
+
+### Changed (breaking)
+- `Prepared::apply_in_child` is now `unsafe fn`, with a `# Safety` section: it
+  is for a freshly forked, single-threaded child that goes on to `execve`.
+  `Command` is unaffected. Callers that own the fork (`pre_exec`) already sit
+  in an `unsafe` block; add `unsafe` around the call.
+- The workload now starts in a new session (`setsid`) by default, so it shares
+  no controlling terminal with the caller. Job control (Ctrl-C reaching the
+  workload) needs `Profile::new_session(false)`.
+- `Applied` gains `fds_sealed` and `new_session`.
+
+### Added
+- Descriptors above 2 are marked close-on-exec before the workload starts,
+  whatever the host set. `Profile::keep_fd(fd)` lists one to hand over.
+- `Command::spawn` reports what the child could not apply: a non-strict cgroup
+  join that failed, or descriptors that could not all be sealed, now appear in
+  `Child::report().skipped` (and `complete()` is false).
+
+### Fixed
+- The PID-namespace init checks that its parent-death signal was armed and
+  that the reaper is still alive, instead of assuming both.
+- Removed two redundant `unsafe impl`s (`Send`/`Sync` for `Prepared`).
+
 ## 0.1.1 — 2026-12-02
 
 ### Fixed

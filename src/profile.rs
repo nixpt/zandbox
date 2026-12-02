@@ -95,6 +95,12 @@ pub struct Profile {
     pub(crate) env_clear: bool,
     pub(crate) env: Vec<(OsString, OsString)>,
     pub(crate) strict: bool,
+    /// Descriptors the workload may inherit (process-local, never serialized).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) keep_fds: Vec<std::os::fd::RawFd>,
+    /// `true` leaves the child in the caller's session (inverse of
+    /// [`Profile::new_session`], so the default profile starts a new one).
+    pub(crate) inherit_session: bool,
 }
 
 impl Profile {
@@ -222,6 +228,25 @@ impl Profile {
     /// Set one variable in the child.
     pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.env.push((key.into(), value.into()));
+        self
+    }
+
+    // ---- descriptors and session ---------------------------------------
+
+    /// Let the workload inherit `fd`. Every other descriptor above 2 is made
+    /// close-on-exec before the workload starts, whatever flags the host gave
+    /// it. Listing a descriptor is a decision to hand it to the sandboxed
+    /// program; it keeps whatever access it was opened with.
+    pub fn keep_fd(mut self, fd: std::os::fd::RawFd) -> Self {
+        self.keep_fds.push(fd);
+        self
+    }
+
+    /// Start the workload in a new session (`setsid`), so it has no
+    /// controlling terminal and cannot reach the caller's. On by default;
+    /// turn it off to keep job control (Ctrl-C reaching the workload).
+    pub fn new_session(mut self, on: bool) -> Self {
+        self.inherit_session = !on;
         self
     }
 

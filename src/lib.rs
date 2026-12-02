@@ -36,7 +36,7 @@
 //! | allowlisted path cannot be opened | `Error::Unavailable("landlock")` | that rule skipped, reported |
 //! | cgroup parent missing / not cgroup v2 / `mkdir` fails | `Error::Unavailable("cgroup")` | no cgroup, reported |
 //! | controller missing or limit write fails | `Error::Unavailable("cgroup.<ctrl>")` | that limit skipped, reported |
-//! | cgroup join fails in the child | spawn fails (errno) | runs outside the cgroup (`Applied::cgroup_joined = false`) |
+//! | cgroup join fails in the child | spawn fails (errno) | runs outside the cgroup; `Report::skipped` names `cgroup` (and `Applied::cgroup_joined = false` for raw callers) |
 //! | seccomp unsupported / unknown syscall name | error | skipped / name ignored, reported |
 //! | user ns requested but the host refuses `unshare(CLONE_NEWUSER)` (sysctl off, container seccomp, LSM) | `Error::Unavailable("user_ns")` | skipped, no namespace of the set is made, reported as `user_ns` |
 //! | namespaces without root or user ns | `Error::Unavailable("namespaces")` | `unshare` fails with `EPERM` at spawn |

@@ -71,6 +71,12 @@ pub struct Applied {
     pub landlock_abi: u32,
     /// A seccomp filter was installed.
     pub seccomp_applied: bool,
+    /// Every descriptor above 2 that is not in the profile's keep-list was
+    /// marked close-on-exec, so none of them reaches the workload.
+    pub fds_sealed: bool,
+    /// The task became a session leader (`setsid`), detached from the
+    /// caller's controlling terminal.
+    pub new_session: bool,
 }
 
 /// A [`Profile`] with everything that allocates or touches the filesystem
@@ -93,12 +99,12 @@ pub struct Prepared {
     seccomp: Option<Vec<libc::sock_filter>>,
     env_clear: bool,
     env: Vec<(OsString, OsString)>,
+    /// Sorted, deduplicated descriptors (>= 3) that stay inheritable.
+    keep_fds: Vec<libc::c_int>,
+    /// Call `setsid` in the child.
+    new_session: bool,
     report: Report,
 }
-
-// SAFETY: sock_filter is plain data; Prepared is only read after construction.
-unsafe impl Send for Prepared {}
-unsafe impl Sync for Prepared {}
 
 impl Profile {
     /// Do every allocation, probe, path lookup, ruleset build, BPF compile and
@@ -217,6 +223,14 @@ impl Profile {
             seccomp,
             env_clear: self.env_clear,
             env: self.env.clone(),
+            keep_fds: {
+                let mut k: Vec<libc::c_int> =
+                    self.keep_fds.iter().copied().filter(|&fd| fd > 2).collect();
+                k.sort_unstable();
+                k.dedup();
+                k
+            },
+            new_session: !self.inherit_session,
             report,
         })
     }
@@ -346,10 +360,65 @@ impl Prepared {
     /// 5. **landlock** — `landlock_restrict_self` with the prebuilt ruleset;
     /// 6. **seccomp** — last, since it can forbid what comes before it.
     ///
+    /// Before step 1 the child also (a) marks every descriptor above 2 that
+    /// is not in [`Profile::keep_fd`]'s list close-on-exec, so nothing the
+    /// host had open reaches the workload, and (b) starts a new session
+    /// (`setsid`) unless [`Profile::new_session`] was turned off.
+    ///
     /// Errors carry the failing step and errno ([`Error::Child`]). Through
     /// `std::process::Command::spawn` only the errno survives.
-    pub fn apply_in_child(&self) -> Result<Applied, Error> {
-        let mut applied = Applied::default();
+    ///
+    /// # Safety
+    ///
+    /// Call this only in a freshly forked child that is single-threaded, and
+    /// that goes on to `execve` (or exits) without returning into code that
+    /// shares state with the parent. Specifically:
+    ///
+    /// * With a PID namespace the call forks again; the original process
+    ///   closes every descriptor it holds and never returns. It must be a
+    ///   process whose descriptors it owns outright, which is not true of a
+    ///   thread in a running multithreaded program.
+    /// * The grandchild returns `Ok` as a copy of the calling process. Run it
+    ///   to `execve`, not back into the caller's other threads' world.
+    /// * Descriptors above 2 are made close-on-exec in the calling process.
+    ///
+    /// Calling it in a live multithreaded process, or in the parent, is
+    /// undefined behaviour in the sense of Rust's I/O-safety rules.
+    ///
+    /// Safe code cannot call it:
+    ///
+    /// ```compile_fail
+    /// let p = zandbox::Profile::new().prepare().unwrap();
+    /// let _ = p.apply_in_child();
+    /// ```
+    pub unsafe fn apply_in_child(&self) -> Result<Applied, Error> {
+        // 0. descriptors and session
+        let mut applied = Applied {
+            fds_sealed: seal_fds(&self.keep_fds),
+            ..Applied::default()
+        };
+        if !applied.fds_sealed && self.report.strict {
+            return Err(Error::Child {
+                step: "close inherited descriptors",
+                errno: libc::EMFILE,
+            });
+        }
+        if self.new_session {
+            // SAFETY: plain syscall.
+            if libc::setsid() < 0 {
+                // EPERM: already a group leader. A session is the tty
+                // isolation; strict mode does not run without it.
+                let e = errno();
+                if self.report.strict {
+                    return Err(Error::Child {
+                        step: "setsid",
+                        errno: e,
+                    });
+                }
+            } else {
+                applied.new_session = true;
+            }
+        }
 
         // 1. cgroup
         if let Some(cg) = &self.cgroup {
@@ -380,28 +449,62 @@ impl Prepared {
 
         // 3. PID namespace: fork so the workload is PID 1 of the new ns.
         if self.namespaces.pid {
-            // SAFETY: fork in a single-threaded process; the parent branch
-            // below only issues async-signal-safe calls and never returns.
+            // A pipe whose write end only the reaper keeps: when it is
+            // closed the reaper is gone. `getppid` cannot answer that across
+            // the namespace boundary (it returns 0).
+            let mut life = [-1 as libc::c_int; 2];
+            // SAFETY: pipe2 writes two ints.
+            if unsafe { libc::pipe2(life.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                return Err(Error::Child {
+                    step: "pipe (pid namespace)",
+                    errno: errno(),
+                });
+            }
+            // SAFETY: fork in a single-threaded process (the caller's
+            // contract); the parent branch below only issues
+            // async-signal-safe calls and never returns.
             let pid = unsafe { libc::fork() };
             if pid < 0 {
+                let e = errno();
+                // SAFETY: closing our own pipe ends.
+                unsafe {
+                    libc::close(life[0]);
+                    libc::close(life[1]);
+                }
                 return Err(Error::Child {
                     step: "fork (pid namespace)",
-                    errno: errno(),
+                    errno: e,
                 });
             }
             if pid > 0 {
                 // SAFETY: see reap.
-                unsafe { reap(pid) }
+                unsafe { reap(pid, life[1]) }
             }
-            // SAFETY: integer prctl.
+            // SAFETY: closing our copy of the reaper's end; integer prctl;
+            // a zero-timeout poll on our own read end.
             unsafe {
-                libc::prctl(
+                libc::close(life[1]);
+                let armed = libc::prctl(
                     libc::PR_SET_PDEATHSIG,
                     libc::SIGKILL as libc::c_ulong,
                     0,
                     0,
                     0,
                 );
+                let e = errno();
+                // The reaper may have died before the signal was armed;
+                // PDEATHSIG only fires for a death after that point.
+                let reaper_gone = write_end_closed(life[0]);
+                libc::close(life[0]);
+                if armed != 0 {
+                    return Err(Error::Child {
+                        step: "prctl(PR_SET_PDEATHSIG)",
+                        errno: e,
+                    });
+                }
+                if reaper_gone {
+                    libc::_exit(128 + libc::SIGKILL);
+                }
             }
             applied.pid_namespace_init = true;
         }
@@ -460,11 +563,20 @@ impl Prepared {
 ///
 /// # Safety
 /// Must run in a single-threaded forked process.
-unsafe fn reap(child: libc::pid_t) -> ! {
-    const SYS_CLOSE_RANGE: libc::c_long = 436; // unified number
-    if libc::syscall(SYS_CLOSE_RANGE, 0u32, u32::MAX, 0u32) != 0 {
+unsafe fn reap(child: libc::pid_t, keep: libc::c_int) -> ! {
+    // Close everything except `keep` (the liveness pipe's write end).
+    let k = keep as u32;
+    let below = if k == 0 {
+        0
+    } else {
+        libc::syscall(libc::SYS_close_range, 0u32, k - 1, 0u32)
+    };
+    let above = libc::syscall(libc::SYS_close_range, k.saturating_add(1), u32::MAX, 0u32);
+    if below != 0 || above != 0 {
         for fd in 0..4096 {
-            libc::close(fd);
+            if fd != keep {
+                libc::close(fd);
+            }
         }
     }
     let mut status: libc::c_int = 0;
@@ -490,4 +602,202 @@ unsafe fn reap(child: libc::pid_t) -> ! {
         libc::_exit(128 + sig);
     }
     libc::_exit(127)
+}
+
+/// Whether every write end of the pipe whose read end is `rd` is closed.
+/// Zero-timeout `poll`; async-signal-safe.
+pub(crate) fn write_end_closed(rd: libc::c_int) -> bool {
+    let mut p = libc::pollfd {
+        fd: rd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: p is a valid pollfd.
+    unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & libc::POLLHUP != 0 }
+}
+
+/// `CLOSE_RANGE_CLOEXEC` (Linux 5.11).
+const CLOSE_RANGE_CLOEXEC: u32 = 4;
+
+/// Mark every descriptor above 2 close-on-exec, except `keep` (which is made
+/// inheritable). Async-signal-safe. Returns whether every descriptor is
+/// covered. Closing is `close_range(2)` with `CLOSE_RANGE_CLOEXEC`; hosts
+/// without it (before Linux 5.11) walk `/proc/self/fd`, then fall back to a
+/// bounded scan up to `RLIMIT_NOFILE`.
+///
+/// # Safety
+/// Changes descriptor flags of the calling process.
+pub(crate) unsafe fn seal_fds(keep: &[libc::c_int]) -> bool {
+    let mut covered = true;
+    let mut start: u32 = 3;
+    for &k in keep.iter().chain(std::iter::once(&-1)) {
+        let end = if k < 0 { u32::MAX } else { k as u32 - 1 };
+        if k >= 0 && (k as u32) < start {
+            continue;
+        }
+        if end >= start
+            && libc::syscall(libc::SYS_close_range, start, end, CLOSE_RANGE_CLOEXEC) != 0
+        {
+            covered = false;
+            break;
+        }
+        if k >= 0 {
+            start = k as u32 + 1;
+        }
+    }
+    if !covered {
+        covered = seal_fds_proc(keep) || seal_fds_scan(keep);
+    }
+    for &k in keep {
+        libc::fcntl(k, libc::F_SETFD, 0);
+    }
+    covered
+}
+
+fn is_kept(keep: &[libc::c_int], fd: libc::c_int) -> bool {
+    keep.binary_search(&fd).is_ok()
+}
+
+/// Walk `/proc/self/fd` with raw `getdents64` into a stack buffer.
+pub(crate) unsafe fn seal_fds_proc(keep: &[libc::c_int]) -> bool {
+    let dirfd = libc::open(
+        c"/proc/self/fd".as_ptr(),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    );
+    if dirfd < 0 {
+        return false;
+    }
+    #[repr(C, align(8))]
+    struct Buf([u8; 2048]);
+    let mut buf = Buf([0; 2048]);
+    let mut ok = true;
+    loop {
+        let n = libc::syscall(libc::SYS_getdents64, dirfd, buf.0.as_mut_ptr(), buf.0.len());
+        if n < 0 {
+            ok = false;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < n as usize {
+            // linux_dirent64: ino u64, off i64, reclen u16, type u8, name.
+            let reclen = u16::from_ne_bytes([buf.0[off + 16], buf.0[off + 17]]) as usize;
+            let name = &buf.0[off + 19..off + reclen];
+            let mut fd: libc::c_int = 0;
+            let mut digits = false;
+            for &c in name {
+                if c == 0 {
+                    break;
+                }
+                if !c.is_ascii_digit() {
+                    digits = false;
+                    break;
+                }
+                digits = true;
+                fd = fd
+                    .saturating_mul(10)
+                    .saturating_add((c - b'0') as libc::c_int);
+            }
+            if digits && fd > 2 && fd != dirfd && !is_kept(keep, fd) {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            off += reclen;
+        }
+    }
+    libc::close(dirfd);
+    ok
+}
+
+/// Last resort: set the flag on every number up to a bounded limit.
+pub(crate) unsafe fn seal_fds_scan(keep: &[libc::c_int]) -> bool {
+    const CAP: u64 = 65536;
+    let mut rl: libc::rlimit = std::mem::zeroed();
+    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
+        return false;
+    }
+    let top = rl.rlim_cur.min(CAP) as libc::c_int;
+    for fd in 3..top {
+        if !is_kept(keep, fd) {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    rl.rlim_cur <= CAP
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_is_send_and_sync_without_unsafe_impls() {
+        fn assert<T: Send + Sync>() {}
+        assert::<Prepared>();
+    }
+
+    /// Run `f` in a forked child; true if it exited 0.
+    fn in_child(f: impl FnOnce() -> bool) -> bool {
+        // SAFETY: the child runs `f` (plain syscalls) and `_exit`s.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                libc::_exit(if f() { 0 } else { 1 });
+            }
+            let mut st = 0;
+            libc::waitpid(pid, &mut st, 0);
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0
+        }
+    }
+
+    fn flag(fd: libc::c_int) -> libc::c_int {
+        unsafe { libc::fcntl(fd, libc::F_GETFD) }
+    }
+
+    fn pipe_plain() -> (libc::c_int, libc::c_int) {
+        let mut p = [0; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        (p[0], p[1])
+    }
+
+    #[test]
+    fn liveness_pipe_reports_a_closed_write_end() {
+        let (r, w) = pipe_plain();
+        assert!(!write_end_closed(r), "writer still open");
+        unsafe { libc::close(w) };
+        assert!(write_end_closed(r), "writer closed");
+        unsafe { libc::close(r) };
+    }
+
+    #[test]
+    fn seal_marks_cloexec_and_keeps_listed_fd() {
+        assert!(in_child(|| unsafe {
+            let (a, b) = pipe_plain();
+            let keep = [b];
+            let ok = seal_fds(&keep);
+            ok && flag(a) & libc::FD_CLOEXEC != 0 && flag(b) & libc::FD_CLOEXEC == 0
+        }));
+    }
+
+    #[test]
+    fn proc_fallback_marks_cloexec_and_keeps_listed_fd() {
+        assert!(in_child(|| unsafe {
+            let (a, b) = pipe_plain();
+            let keep = [b];
+            seal_fds_proc(&keep)
+                && flag(a) & libc::FD_CLOEXEC != 0
+                && flag(b) & libc::FD_CLOEXEC == 0
+        }));
+    }
+
+    #[test]
+    fn scan_fallback_marks_cloexec_and_keeps_listed_fd() {
+        assert!(in_child(|| unsafe {
+            let (a, b) = pipe_plain();
+            let keep = [b];
+            seal_fds_scan(&keep);
+            flag(a) & libc::FD_CLOEXEC != 0 && flag(b) & libc::FD_CLOEXEC == 0
+        }));
+    }
 }
