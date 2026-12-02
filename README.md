@@ -20,7 +20,11 @@ exo-light's subprocess backend, and antarikshya's mandala native adapter.
 [![docs.rs](https://docs.rs/zandbox/badge.svg)](https://docs.rs/zandbox)
 [![ci](https://github.com/nixpt/zandbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nixpt/zandbox/actions/workflows/ci.yml)
 
-**Status:** 0.1.0, published on [crates.io](https://crates.io/crates/zandbox) (2026-10-31). Linux only.
+**Status:** 0.2.0, published on [crates.io](https://crates.io/crates/zandbox) (2026-12-02). Linux only.
+
+> **0.1.x is affected by [GHSA-3f3h-pqxc-9g5q](https://github.com/nixpt/zandbox/security/advisories/GHSA-3f3h-pqxc-9g5q)** (file descriptors inherited
+> across the sandbox boundary; `apply_in_child` closing other threads' descriptors).
+> Upgrade to 0.2: see [Upgrading from 0.1](#upgrading-from-01).
 
 ```bash
 cargo add zandbox
@@ -60,6 +64,24 @@ skipped; `apply_in_child` (an `unsafe fn`: read its `# Safety` section)
 returns an `Applied` with what the child did. Before anything else it marks
 every descriptor above 2 close-on-exec (`Profile::keep_fd` opts one out) and
 starts a new session (`Profile::new_session(false)` opts out).
+
+## Upgrading from 0.1
+
+0.2.0 is a breaking release. In `Cargo.toml`, change the dependency to `zandbox = "0.2"`:
+0.2 is not semver-compatible with 0.1, so `cargo update` alone won't pick it up.
+
+- **`Command` users:** no code changes. Two behaviours change:
+  - descriptors above 2 are marked close-on-exec before the workload starts. If the
+    workload needs one (a socket or pipe you pass in), list it with `Profile::keep_fd(fd)`;
+  - the workload starts in a new session (`setsid`), with no controlling terminal shared with
+    the caller. If you need job control (Ctrl-C reaching the workload), use
+    `Profile::new_session(false)`.
+- **Two-step API users (`Prepared::apply_in_child`):** it is now `unsafe fn`. Call it only in a
+  freshly forked, single-threaded child that goes on to `execve` or exit, typically inside
+  `pre_exec`, which is already `unsafe`. Read its `# Safety` section.
+- **Reports:** a non-strict cgroup join that failed, or descriptors that could not all be
+  sealed, now appear in `Child::report().skipped`, and `complete()` is false. Check it if you
+  run non-strict and rely on the limits.
 
 ## Guarantees
 
@@ -131,6 +153,18 @@ systemd-run --user --scope -p Delegate=yes bash -c '
   echo "+pids +memory +cpu" > $CG/cgroup.subtree_control
   ZANDBOX_CGROUP_PARENT=$CG/sandboxes cargo test -- --include-ignored'
 ```
+
+## Security
+
+zandbox is a security boundary, so bugs that let a workload reach something its `Profile`
+denies, or that make a requested primitive fail open, are security bugs. Report them
+privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
+
+Published advisories:
+
+| Advisory | Affected | Fixed | Summary |
+|---|---|---|---|
+| [GHSA-3f3h-pqxc-9g5q](https://github.com/nixpt/zandbox/security/advisories/GHSA-3f3h-pqxc-9g5q) | < 0.2.0 | 0.2.0 | inherited descriptors reach the sandboxed workload; safe `apply_in_child` can close other threads' descriptors; non-strict cgroup failures not reported |
 
 ## Provenance
 
