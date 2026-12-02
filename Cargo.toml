@@ -1,6 +1,6 @@
 [package]
 name = "zandbox"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.80"
 description = "Linux process sandboxing applied from pre_exec: namespaces, capability drop, landlock, seccomp, cgroup v2 limits, a clean environment, fail-closed by choice."

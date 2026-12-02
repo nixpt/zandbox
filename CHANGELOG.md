@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.1 — 2026-12-02
+
+### Fixed
+- Non-strict `Profile::prepare` / `Command::spawn` no longer hard-fail when the
+  host refuses `unshare(CLONE_NEWUSER)`. `prepare` only read the sysctls, so a
+  container whose seccomp profile (Docker's default) or LSM blocks user
+  namespaces got `Spawn(EPERM)` from the child instead of a skipped primitive.
+  It now probes by trying, in a throwaway forked child (cached per process):
+  strict returns `Error::Unavailable("user_ns")`; non-strict drops the whole
+  namespace set (the others need the user namespace when unprivileged), lists
+  `user_ns` in `Report::skipped`, and runs. A profile that asks for a
+  namespace *without* `user_ns` still fails at spawn: that is a profile
+  mistake, not a host limit.
+
 ## 0.1.0 — 2026-10-31
 
 First real version, ported from exosphere @ `0c35ddec`
