@@ -112,7 +112,7 @@ impl Profile {
             strict: self.strict,
             ..Report::default()
         };
-        let ns = self.namespaces;
+        let mut ns = self.namespaces;
 
         // SAFETY: trivial getters.
         let (uid, gid, euid) = unsafe { (libc::getuid(), libc::getgid(), libc::geteuid()) };
@@ -131,6 +131,26 @@ impl Profile {
                 "user_ns",
                 "unprivileged user namespaces are disabled (kernel.unprivileged_userns_clone=0 or user.max_user_namespaces=0)",
             ));
+        }
+        // The sysctl check above cannot see a container seccomp filter, an LSM
+        // or a missing capability that refuses `unshare(CLONE_NEWUSER)` while
+        // `max_user_namespaces` is non-zero. Ask the kernel by trying. Only
+        // when a user namespace was requested: without one, a namespace the
+        // caller asked for that fails is a profile mistake and stays a hard
+        // spawn error (see `child_side_error_reaches_spawn`).
+        if ns.user {
+            if let Err(errno) = user_ns_probe() {
+                let why = format!(
+                    "unshare(CLONE_NEWUSER) is refused (errno {errno}): user namespaces are blocked here (container seccomp profile, LSM, or missing capability)"
+                );
+                if self.strict {
+                    return Err(Error::unavailable("user_ns", why));
+                }
+                // Every other namespace needs this one when unprivileged, so
+                // the whole set goes; the report names what was dropped.
+                report.skip("user_ns", format!("{why}; running without any namespace"));
+                ns = Namespaces::default();
+            }
         }
         let user_map = if ns.user {
             match self.user_map {
@@ -200,6 +220,37 @@ impl Profile {
             report,
         })
     }
+}
+
+/// Can this process create a user namespace right now? `unshare` in a
+/// throwaway forked child (it would change this process otherwise); the child
+/// makes two syscalls, so it is safe from a multithreaded parent. Cached for
+/// the life of the process: neither seccomp nor the sysctls loosen under it.
+fn user_ns_probe() -> Result<(), i32> {
+    use std::sync::OnceLock;
+    static RESULT: OnceLock<Result<(), i32>> = OnceLock::new();
+    *RESULT.get_or_init(|| {
+        // SAFETY: the child only calls unshare and _exit.
+        unsafe {
+            let pid = libc::fork();
+            if pid < 0 {
+                // Cannot probe: do not claim the namespace is blocked.
+                return Ok(());
+            }
+            if pid == 0 {
+                let r = libc::unshare(libc::CLONE_NEWUSER);
+                libc::_exit(if r == 0 { 0 } else { errno().clamp(1, 255) });
+            }
+            let mut st = 0;
+            if libc::waitpid(pid, &mut st, 0) != pid || !libc::WIFEXITED(st) {
+                return Ok(());
+            }
+            match libc::WEXITSTATUS(st) {
+                0 => Ok(()),
+                e => Err(e),
+            }
+        }
+    })
 }
 
 fn userns_enabled() -> bool {

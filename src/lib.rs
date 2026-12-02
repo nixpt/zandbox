@@ -18,7 +18,7 @@
 //! | step | before fork ([`Profile::prepare`]) | after fork ([`Prepared::apply_in_child`]) |
 //! |---|---|---|
 //! | cgroup | check parent, enable controllers, `mkdir`, write `memory.max` / `cpu.max` / `pids.max` | write `0` to `cgroup.procs` |
-//! | namespaces | strict: refuse non-root without user ns, or user ns disabled; format uid/gid map lines | `unshare`; `setgroups`=`deny`, `uid_map`, `gid_map` |
+//! | namespaces | strict: refuse non-root without user ns, or user ns disabled; probe `unshare(CLONE_NEWUSER)` in a throwaway child (strict: refuse, non-strict: skip and report); format uid/gid map lines | `unshare`; `setgroups`=`deny`, `uid_map`, `gid_map` |
 //! | PID namespace | — | `fork`; parent becomes the reaper, child is PID 1 |
 //! | capabilities | keep-mask, `cap_last_cap` | `PR_CAPBSET_DROP`, ambient clear, `capget`/`capset`, ambient raise, `no_new_privs` |
 //! | landlock | ABI probe, ruleset fd, open + add every path | `no_new_privs`, `landlock_restrict_self` |
@@ -38,6 +38,7 @@
 //! | controller missing or limit write fails | `Error::Unavailable("cgroup.<ctrl>")` | that limit skipped, reported |
 //! | cgroup join fails in the child | spawn fails (errno) | runs outside the cgroup (`Applied::cgroup_joined = false`) |
 //! | seccomp unsupported / unknown syscall name | error | skipped / name ignored, reported |
+//! | user ns requested but the host refuses `unshare(CLONE_NEWUSER)` (sysctl off, container seccomp, LSM) | `Error::Unavailable("user_ns")` | skipped, no namespace of the set is made, reported as `user_ns` |
 //! | namespaces without root or user ns | `Error::Unavailable("namespaces")` | `unshare` fails with `EPERM` at spawn |
 //! | `unshare` fails | spawn fails | spawn fails |
 //! | keep-listed capability not held | spawn fails (`EPERM`) | silently not kept |
