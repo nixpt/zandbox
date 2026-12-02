@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-02
+
+### Security
+- Fixes [GHSA-3f3h-pqxc-9g5q](https://github.com/nixpt/zandbox/security/advisories/GHSA-3f3h-pqxc-9g5q) (medium): file descriptors the host opened
+  without close-on-exec reached the sandboxed workload, past landlock; the safe
+  `Prepared::apply_in_child` could fork and close descriptors owned by other
+  threads; non-strict cgroup join failures were not reported. All versions
+  before 0.2.0 are affected. See *Upgrading from 0.1* in the README.
 
 ### Changed (breaking)
 - `Prepared::apply_in_child` is now `unsafe fn`, with a `# Safety` section: it
