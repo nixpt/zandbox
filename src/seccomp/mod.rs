@@ -17,6 +17,25 @@
 //!   in strict mode they are an error;
 //! * the deny action is configurable ([`SeccompAction`]); the default is
 //!   exosphere's `SECCOMP_RET_KILL_PROCESS`.
+//!
+//! The BPF program itself is now compiled by the [`seccompiler`] crate
+//! instead of the hand-rolled builder: its generated program starts with the
+//! same architecture check (kill on mismatch), and an x32-ABI syscall number
+//! matches no allowlist entry, so it lands on the deny action exactly as the
+//! explicit x32 check did. What stays local, deliberately:
+//!
+//! * syscall *name* resolution ([`arch`]) and the built-in profiles
+//!   ([`profiles`]): seccompiler takes numbers, and its name table is behind
+//!   its `json` feature and not a public name-to-number API;
+//! * installing the filter in the child: `seccompiler::apply_filter` merges
+//!   the `prctl` and `seccomp` steps and builds an `io::Error` on failure,
+//!   while [`crate::Prepared::apply_in_child`] must stay async-signal-safe
+//!   with an exact step/errno. The child keeps its two syscalls on the
+//!   precompiled program;
+//! * [`builder`]: retained as public API for compatibility, no longer used
+//!   internally. Deprecating/removing it is a breaking-change decision.
+//!
+//! [`seccompiler`]: https://docs.rs/seccompiler
 
 pub mod arch;
 pub mod builder;
@@ -84,6 +103,28 @@ pub enum SeccompAction {
     Errno(u16),
     /// `SECCOMP_RET_LOG`: allow, but log to the audit log.
     Log,
+}
+
+impl From<SeccompAction> for seccompiler::SeccompAction {
+    fn from(action: SeccompAction) -> Self {
+        match action {
+            SeccompAction::KillProcess => seccompiler::SeccompAction::KillProcess,
+            SeccompAction::KillThread => seccompiler::SeccompAction::KillThread,
+            SeccompAction::Trap => seccompiler::SeccompAction::Trap,
+            SeccompAction::Errno(e) => seccompiler::SeccompAction::Errno(u32::from(e)),
+            SeccompAction::Log => seccompiler::SeccompAction::Log,
+        }
+    }
+}
+
+impl From<Architecture> for seccompiler::TargetArch {
+    fn from(arch: Architecture) -> Self {
+        match arch {
+            Architecture::X86_64 => seccompiler::TargetArch::x86_64,
+            Architecture::Aarch64 => seccompiler::TargetArch::aarch64,
+            Architecture::Riscv64 => seccompiler::TargetArch::riscv64,
+        }
+    }
 }
 
 impl SeccompAction {
@@ -191,19 +232,26 @@ impl Seccomp {
         if numbers.is_empty() {
             return Err("seccomp allowlist resolves to no syscalls".into());
         }
-        // A single conditional jump can skip at most 255 instructions, and
-        // each entry is two instructions; the table layout here only ever
-        // jumps by 0 or 1, so the only limit is BPF_MAXINSNS.
-        let mut b = BpfBuilder::new();
-        b.build_allowlist(
-            arch.audit_arch(),
-            arch == Architecture::X86_64,
-            &numbers,
-            libc::SECCOMP_RET_ALLOW,
-            self.action.ret_value(),
-        );
-        let program: Vec<libc::sock_filter> = b
-            .finish()
+        // Compile with seccompiler: an empty rule vector per syscall means
+        // "match unconditionally", match = Allow, mismatch = the deny
+        // action. The crate prepends the architecture check (kill on
+        // mismatch) and enforces the kernel's 4096-instruction limit; its
+        // layout is five instructions per allowed syscall, so even the
+        // largest profile is far under it. The empty-allowlist error above
+        // is kept: seccompiler would happily compile "deny everything".
+        let rules = numbers
+            .iter()
+            .map(|&n| (i64::from(n), Vec::new()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let filter = seccompiler::SeccompFilter::new(
+            rules,
+            self.action.into(),
+            seccompiler::SeccompAction::Allow,
+            arch.into(),
+        )
+        .map_err(|e| e.to_string())?;
+        let program: Vec<libc::sock_filter> = seccompiler::BpfProgram::try_from(filter)
+            .map_err(|e| e.to_string())?
             .into_iter()
             .map(|i| libc::sock_filter {
                 code: i.code,
@@ -212,12 +260,6 @@ impl Seccomp {
                 k: i.k,
             })
             .collect();
-        if program.len() > 4096 {
-            return Err(format!(
-                "seccomp program has {} instructions (kernel limit 4096)",
-                program.len()
-            ));
-        }
         Ok(CompiledFilter {
             program,
             allowed: numbers.len(),
@@ -262,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn test_builder_compilation() {
+    fn test_compile_invariants() {
         let arch = Architecture::current().expect("supported arch");
         let f = Seccomp::new(SeccompProfile::Strict)
             .allow("read")
@@ -270,10 +312,43 @@ mod tests {
             .unwrap();
         assert!(!f.program.is_empty());
         assert!(f.unknown.is_empty());
-        // arch load, arch check, kill, nr load [, x32 check, deny], table, default
-        let table = 2 * f.allowed;
-        let prologue = if arch == Architecture::X86_64 { 6 } else { 4 };
-        assert_eq!(f.program.len(), prologue + table + 1);
+        assert!(f.program.len() <= 4096);
+        // Architecture check first: load arch, compare, kill on mismatch.
+        assert_eq!(f.program[0].code, 0x20); // BPF_LD | BPF_W | BPF_ABS
+        assert_eq!(f.program[0].k, 4); // seccomp_data.arch offset
+        assert_eq!(f.program[1].k, arch.audit_arch());
+        assert_eq!(f.program[2].k, libc::SECCOMP_RET_KILL_PROCESS);
+        // Last instruction is the default (deny) action.
+        assert_eq!(
+            f.program.last().unwrap().k,
+            SeccompAction::KillProcess.ret_value()
+        );
+    }
+
+    #[test]
+    fn test_compile_every_architecture_and_action() {
+        for arch in [
+            Architecture::X86_64,
+            Architecture::Aarch64,
+            Architecture::Riscv64,
+        ] {
+            for action in [
+                SeccompAction::KillProcess,
+                SeccompAction::KillThread,
+                SeccompAction::Trap,
+                SeccompAction::Errno(libc::EPERM as u16),
+                SeccompAction::Log,
+            ] {
+                let f = Seccomp::new(SeccompProfile::Default)
+                    .action(action)
+                    .compile(arch)
+                    .unwrap();
+                assert!(f.allowed > 100, "{arch:?} {action:?}");
+                assert!(f.unknown.is_empty(), "{arch:?} {action:?}");
+                assert!(f.program.len() <= 4096, "{arch:?} {action:?}");
+                assert_eq!(f.program.last().unwrap().k, action.ret_value());
+            }
+        }
     }
 
     #[test]

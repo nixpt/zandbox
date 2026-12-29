@@ -1,5 +1,9 @@
 //! Classic-BPF program builder for seccomp.
 //!
+//! Retained as public API for compatibility; [`super::Seccomp::compile`]
+//! no longer uses it (the `seccompiler` crate compiles the program).
+//! Deprecating or removing it is a breaking-change decision.
+//!
 //! Ported from exosphere `crates/exo/seccomp-guard/src/seccomp/builder.rs`
 //! (@ `0c35ddec`). Added while porting: an architecture check prologue and
 //! (x86_64) an x32-ABI rejection, see [`BpfBuilder::build_allowlist`].
