@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- The seccomp BPF program is compiled with the `seccompiler` crate (0.5.0,
+  no `json` feature) instead of the hand-rolled BPF builder. No API or
+  policy change: same profiles, allow/block resolution, unknown-name
+  reporting and deny actions; wrong-architecture syscalls still kill the
+  process and x32-ABI numbers still hit the deny action (they match no
+  allowlist entry). The compiled program is larger (five instructions per
+  allowed syscall instead of two, still far under the kernel's 4096 limit).
+  The public `seccomp::builder` types remain for compatibility but are no
+  longer used internally. New dependency: `seccompiler` (`libc` only).
+
 ## 0.2.0 — 2026-12-02
 
 ### Security
