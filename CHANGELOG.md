@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- The landlock ruleset is built with the `landlock` crate (0.4.8) instead of
+  hand-rolled `landlock_create_ruleset` / `landlock_add_rule` syscalls and
+  access-bit constants. No API or policy change: handled rights are still
+  capped at ABI v3 semantics (`REFER`/`TRUNCATE` when the kernel has them;
+  device ioctls and network rules still not handled), strict/non-strict
+  behaviour and `Report::landlock_abi` are unchanged, and the child still
+  only issues `prctl(PR_SET_NO_NEW_PRIVS)` + `landlock_restrict_self` after
+  fork. New dependency: `landlock` (and its `enumflags2`).
+
 ## 0.2.0 — 2026-12-02
 
 ### Security
